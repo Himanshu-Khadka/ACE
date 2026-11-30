@@ -50,6 +50,14 @@ CREATE TABLE IF NOT EXISTS calendar (
 );
 CREATE INDEX IF NOT EXISTS idx_cal_start ON calendar(start_at);
 
+-- what's already in google drive, so we don't upload the same thing twice
+CREATE TABLE IF NOT EXISTS drive_files (
+    doc_id TEXT PRIMARY KEY,      -- same id as documents.id
+    drive_id TEXT NOT NULL,
+    md5 TEXT NOT NULL,            -- of the local file when it was uploaded
+    uploaded_at TEXT NOT NULL
+);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
     title, body, content='documents', content_rowid='rowid', tokenize='porter unicode61'
 );
@@ -137,6 +145,26 @@ class Store:
     def updated_at(self, doc_id: str) -> str | None:
         row = self.conn.execute("SELECT updated_at FROM documents WHERE id=?", (doc_id,)).fetchone()
         return row["updated_at"] if row else None
+
+    def drive_candidates(self, kinds: list[str] | None = None) -> list[dict]:
+        """Documents that have a local file, with what we last pushed to Drive (if anything)."""
+        sql = """SELECT d.id, d.kind, d.title, d.local_path, c.code AS course,
+                        f.drive_id, f.md5 AS drive_md5
+                 FROM documents d JOIN courses c ON c.id = d.course_id
+                 LEFT JOIN drive_files f ON f.doc_id = d.id
+                 WHERE d.local_path IS NOT NULL"""
+        args: list[Any] = []
+        if kinds:
+            sql += f" AND d.kind IN ({','.join('?' * len(kinds))})"
+            args.extend(kinds)
+        return [dict(r) for r in self.conn.execute(sql + " ORDER BY d.id", args)]
+
+    def set_drive_file(self, doc_id: str, drive_id: str, md5: str) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO drive_files(doc_id, drive_id, md5, uploaded_at) "
+            "VALUES (?,?,?,datetime('now'))",
+            (doc_id, drive_id, md5),
+        )
 
     def commit(self) -> None:
         self.conn.commit()

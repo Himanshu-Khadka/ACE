@@ -13,6 +13,13 @@ class Settings:
     base_url: str
     token: str
     data_dir: Path
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    drive_folder: str = "ACE"
+
+    @property
+    def google_token_path(self) -> Path:
+        return self.data_dir / "google_token.json"
 
     @property
     def db_path(self) -> Path:
@@ -39,4 +46,9 @@ def load_settings(require_token: bool = True) -> Settings:
     if not data_dir.is_absolute():
         data_dir = (root / data_dir).resolve()
     data_dir.mkdir(parents=True, exist_ok=True)
-    return Settings(base_url=base_url, token=token, data_dir=data_dir)
+    return Settings(
+        base_url=base_url, token=token, data_dir=data_dir,
+        google_client_id=os.environ.get("GOOGLE_CLIENT_ID", ""),
+        google_client_secret=os.environ.get("GOOGLE_CLIENT_SECRET", ""),
+        drive_folder=os.environ.get("DRIVE_FOLDER", "ACE") or "ACE",
+    )

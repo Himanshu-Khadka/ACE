@@ -38,6 +38,9 @@ src/ace/
   extract.py         text extraction for pdf / pptx / docx / html
   storage.py         sqlite + FTS5 full text search
   sync.py            pulls everything from canvas into the db
+  drive.py           google drive api client
+  drive_push.py      uploads the course folders to drive without duplicates
+  google_auth.py     google sign in (ace drive login)
   deadlines.py       turns assignments/events/planner items into calendar rows + works out status
   service.py         queries shared by the cli, api and mcp server
   ics.py             .ics export for calendar apps
@@ -75,9 +78,92 @@ ace missing               # past due and not submitted
 ace ics                   # write ace.ics with all deadlines + events
 ace search "midterm"      # results grouped by course (--course to filter)
 ace serve                 # API docs at http://127.0.0.1:8000/docs
+ace sync --drive          # sync, then upload anything new to Google Drive
+ace watch                 # keep checking Canvas every 30 min and push new stuff to Drive
 ```
 
 Anywhere it asks for a course you can use the code (`cmput201`, `"CMPUT 201"`), part of the name, or the id.
+
+### Google Drive
+
+ACE can copy everything it downloads into a folder in your Google Drive, laid out the same way as `data/courses/`:
+
+```
+My Drive/
+  ACE/
+    CMPUT 201/
+      files/          lecture slides etc. with their real names
+      assignments/
+      announcements/
+      ...
+```
+
+It never uploads the same thing twice:
+
+- each upload is remembered (Canvas id + md5 of the file) in the db, so unchanged files are skipped without even asking Drive
+- each Drive file is tagged with its Canvas id, so if you lose the db (new laptop) it finds the old uploads instead of making copies
+- if a prof updates a file on Canvas, the Drive copy gets **updated in place** (same link), not duplicated
+- if a prof uploads the exact same file twice, it only goes up once (same content in the same folder = already there)
+
+ACE only asks for the `drive.file` permission, so it can only see and touch the files it uploaded itself, not the rest of your Drive.
+
+#### One time setup (about 10 min)
+
+You need your own Google "OAuth client" so ACE can sign in as you. It's free.
+
+1. Go to https://console.cloud.google.com/ and make a new project (top left project picker > **New project**, call it `ace`).
+2. **APIs & Services > Library**, search **Google Drive API**, click **Enable**.
+3. **APIs & Services > OAuth consent screen** (now called **Google Auth Platform**). Click **Get started**:
+   - app name `ace`, your email as support + contact email
+   - audience: **External**
+   - then under **Audience** add your own Gmail as a **test user**
+4. **Clients > Create client**, type **Desktop app**, name it `ace`. Copy the **Client ID** and **Client secret**.
+5. Put them in `.env`:
+   ```
+   GOOGLE_CLIENT_ID=1234-abc.apps.googleusercontent.com
+   GOOGLE_CLIENT_SECRET=GOCSPX-...
+   ```
+6. Sign in once:
+   ```bash
+   ace drive login
+   ```
+   A browser tab opens. Google will say the app isn't verified, that's fine since it's your own app: **Continue**. The token is saved to `data/google_token.json` (gitignored, keep it private).
+7. Upload:
+   ```bash
+   ace drive push
+   ```
+
+> While the app is in "Testing" mode Google expires the sign in after 7 days and you'd have to `ace drive login` again. To stop that, go to **Audience** and click **Publish app**. Because ACE only uses `drive.file` there's no Google review needed.
+
+Options:
+
+```bash
+ace drive push --files-only   # just the real files, skip the .md notes
+ace drive push --recheck      # check every file against Drive again (re-uploads stuff you deleted there)
+```
+
+`DRIVE_FOLDER` in `.env` changes the folder name (default `ACE`).
+
+#### Getting new files automatically
+
+When a prof uploads something, the next sync downloads it and the push sends it to Drive. Two ways to have that happen by itself:
+
+**Leave it running** (easiest):
+
+```bash
+ace watch              # every 30 min
+ace watch --every 15   # every 15 min
+```
+
+Each round prints what changed, like `uploaded CMPUT 201/files/Lecture 7.pdf`. If the wifi drops it just tries again next round. Ctrl+C stops it.
+
+**Windows Task Scheduler** (runs even if you forget, no window open). In a terminal, change the path to where your `ace` folder is:
+
+```bat
+schtasks /create /tn "ACE sync" /sc hourly /tr "cmd /c cd /d C:\path\to\ace && .venv\Scripts\ace.exe sync --drive >> data\ace.log 2>&1"
+```
+
+It runs every hour while you're logged in, output goes to `data\ace.log`. Remove it with `schtasks /delete /tn "ACE sync"`. (mac/linux: same idea with `crontab -e`.)
 
 ### Adding deadlines to your calendar
 
@@ -124,11 +210,12 @@ Things to ask it: "what do I have due this week?", "make me a study plan for my 
 pytest
 ```
 
-The test fakes the Canvas API so it runs without a token.
+The tests fake the Canvas and Google Drive APIs so they run without a token or internet.
 
 ## TODO
 
 - semantic search with embeddings
 - ~~auto sync on a schedule~~ done in the go version
 - push straight to Google Calendar instead of importing a file
+- ~~upload to google drive~~ done (`ace drive push`, `ace watch`)
 - web UI
