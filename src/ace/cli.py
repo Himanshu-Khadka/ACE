@@ -1,4 +1,4 @@
-"""ace sync | courses | due | missing | ics | search | serve | mcp | mcp-config"""
+"""ace sync | watch | drive | courses | due | missing | ics | search | serve | mcp | mcp-config"""
 from __future__ import annotations
 
 import argparse
@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -26,11 +27,52 @@ def print_items(items: list[dict]) -> None:
         print(f"{local(it['start_at']):<24} {it.get('course') or '':<12} {status:<12} {it['title']}{pts}")
 
 
+def run_sync(cfg, store, courses=None) -> None:
+    from .canvas_client import CanvasClient
+    from .sync import sync_all
+
+    client = CanvasClient(cfg.base_url, cfg.token)
+    try:
+        stats = sync_all(client, store, cfg.courses_dir, courses)
+    finally:
+        client.close()
+    print("\nUpdated:", ", ".join(f"{v} {k}s" for k, v in stats.synced.items()) or "nothing new")
+    if stats.failed:
+        print("No access to:", ", ".join(f"{v} {k}s" for k, v in stats.failed.items()),
+              "(usually locked or unpublished by the prof)")
+    print(f"Saved in {cfg.courses_dir}")
+
+
+def run_push(cfg, store, files_only=False, recheck=False) -> None:
+    from .drive import DriveClient
+    from .drive_push import Pusher
+    from .google_auth import token_getter
+
+    drive = DriveClient(token_getter(cfg))
+    try:
+        stats = Pusher(store, drive, cfg.courses_dir, cfg.drive_folder).push(files_only, recheck)
+    finally:
+        drive.close()
+    print(f"Google Drive ({cfg.drive_folder}/): {stats.summary()}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="ace")
     sub = parser.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("sync", help="download/refresh course content from Canvas")
     s.add_argument("--course", type=int, action="append", help="only sync this course id (repeatable)")
+    s.add_argument("--drive", action="store_true", help="also push new/changed files to Google Drive")
+    w = sub.add_parser("watch", help="keep syncing every N minutes and push new stuff to Drive")
+    w.add_argument("--every", type=float, default=30, help="minutes between syncs (default 30)")
+    w.add_argument("--no-drive", action="store_true", help="only sync, don't upload")
+    w.add_argument("--files-only", action="store_true", help="only upload real files, not the .md notes")
+    g = sub.add_parser("drive", help="google drive: login / push")
+    gsub = g.add_subparsers(dest="drive_cmd", required=True)
+    gsub.add_parser("login", help="sign in to google (opens your browser)")
+    gp = gsub.add_parser("push", help="upload anything new or changed")
+    gp.add_argument("--files-only", action="store_true", help="only upload real files, not the .md notes")
+    gp.add_argument("--recheck", action="store_true",
+                    help="ask drive about every file again (re-uploads ones you deleted from drive)")
     sub.add_parser("courses", help="list synced courses and what's in each")
     d = sub.add_parser("due", help="upcoming deadlines")
     d.add_argument("--days", type=float, default=14)
@@ -57,20 +99,45 @@ def main() -> None:
     from .storage import Store
 
     if args.cmd == "sync":
-        from .canvas_client import CanvasClient
-        from .sync import sync_all
-
         cfg = load_settings()
-        client = CanvasClient(cfg.base_url, cfg.token)
+        store = Store(cfg.db_path)
+        run_sync(cfg, store, args.course)
+        if args.drive:
+            run_push(cfg, store)
+        return
+
+    if args.cmd == "watch":
+        cfg = load_settings()
+        store = Store(cfg.db_path)
+        if not args.no_drive:
+            from .google_auth import token_getter
+
+            token_getter(cfg)  # fail now, not in 30 minutes, if not signed in
+        print(f"Checking Canvas every {args.every:g} min, Ctrl+C to stop.")
         try:
-            stats = sync_all(client, Store(cfg.db_path), cfg.courses_dir, args.course)
-        finally:
-            client.close()
-        print("\nUpdated:", ", ".join(f"{v} {k}s" for k, v in stats.synced.items()) or "nothing new")
-        if stats.failed:
-            print("No access to:", ", ".join(f"{v} {k}s" for k, v in stats.failed.items()),
-                  "(usually locked or unpublished by the prof)")
-        print(f"Saved in {cfg.courses_dir}")
+            while True:
+                print(f"\n--- {datetime.now():%a %b %d %I:%M %p} ---")
+                try:
+                    run_sync(cfg, store)
+                    if not args.no_drive:
+                        run_push(cfg, store, args.files_only)
+                except Exception as exc:  # noqa: BLE001
+                    # wifi dropped, laptop just woke up, canvas down... try again next round
+                    print(f"Sync failed ({exc}), trying again next round.")
+                time.sleep(args.every * 60)
+        except KeyboardInterrupt:
+            print("\nStopped.")
+        return
+
+    if args.cmd == "drive":
+        cfg = load_settings(require_token=False)
+        if args.drive_cmd == "login":
+            from .google_auth import login
+
+            login(cfg)
+            print("Signed in. Now run: ace drive push")
+        else:
+            run_push(cfg, Store(cfg.db_path), args.files_only, args.recheck)
         return
 
     if args.cmd == "mcp":
